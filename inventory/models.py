@@ -81,6 +81,7 @@ class ReceiptIn(_Base):
 class IssueLine(_Base):
     item_id: int
     quantity: float
+    lot_id: Optional[int] = None     # I-D5: required for a lot-tracked item; refused for any other item
 
 
 class IssueIn(_Base):
@@ -101,6 +102,7 @@ class AdjustLine(_Base):
     item_id: int
     quantity: float          # signed: positive = gain (needs total_cost), negative = loss (valued at the average)
     total_cost: Optional[float] = None
+    lot_id: Optional[int] = None     # I-D5: required for a lot-tracked item; the named lot must belong to the item
 
 
 class AdjustIn(_Base):

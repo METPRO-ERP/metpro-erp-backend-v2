@@ -138,6 +138,39 @@ def _stock(cursor, item_ids, warehouse_id: int) -> dict:
     return state
 
 
+def _lot_balances(cursor, lot_ids, warehouse_id: int) -> dict:
+    """{lot_id: quantity} for the lots named, counted over movement lines in one warehouse (I-D5).
+    Receipts and openings add, issues and losses subtract, reversals restore: a void names the lot through its lines."""
+    ids = [i for i in set(lot_ids) if i is not None]
+    out = {i: ZERO for i in ids}
+    if not ids:
+        return out
+    cursor.execute(
+        "SELECT l.lot_id, SUM(l.quantity) AS q FROM inv_movement_lines l JOIN inv_movements m ON m.id = l.movement_id "
+        "WHERE m.warehouse_id = %s AND l.lot_id = ANY(%s) GROUP BY l.lot_id", (warehouse_id, ids))
+    for r in cursor.fetchall():
+        out[r["lot_id"]] = Decimal(str(r["q"]))
+    return out
+
+
+def _named_lot(cursor, item: dict, lot_id, state: dict, warehouse_id: int):
+    """Resolve the lot a line names (I-D5). Lot-tracked items must name a lot of their own; any other item refuses a lot.
+    Loads the lot's current balance into state the first time it is named. Returns the lot id or None."""
+    if not item["tracks_lots"]:
+        if lot_id is not None:
+            raise billing_error("INVENTORY_LOT_NOT_ALLOWED")
+        return None
+    if lot_id is None:
+        raise billing_error("INVENTORY_LOT_NAME_REQUIRED")
+    cursor.execute("SELECT item_id FROM inv_lots WHERE id = %s", (lot_id,))
+    row = cursor.fetchone()
+    if not row or row["item_id"] != item["id"]:
+        raise billing_error("INVENTORY_LOT_MISMATCH")
+    if lot_id not in state:
+        state[lot_id] = _lot_balances(cursor, [lot_id], warehouse_id)[lot_id]
+    return lot_id
+
+
 def _lot_fields(item: dict, lot_ref, weight_lb):
     """(lot_ref, weight) for a lot-tracked item; (None, None) for any other item. Wrong combinations are refused."""
     if not item["tracks_lots"]:
@@ -337,9 +370,16 @@ def item_detail(cur, item_id: int, show_cost: bool) -> dict:
             row.update({"on_hand_value": _f(v), "average_cost": _f(inv.unit_cost(v, q)) if q > 0 else None})
         out["warehouses"].append(row)
     cur.execute("SELECT id, lot_ref, weight_lb, entry_quantity, entry_cost, created_at FROM inv_lots WHERE item_id = %s ORDER BY id", (item_id,))
+    lot_rows = [dict(t) for t in cur.fetchall()]
+    # I-D5: each lot's balance in the default warehouse, so the issue and adjustment pickers show what is available.
+    # Read only; the same figure the posting check uses. No warehouse set up means no balance is shown.
+    cur.execute("SELECT id FROM inv_warehouses WHERE is_active ORDER BY id")
+    wh_rows = cur.fetchall()
+    balances = _lot_balances(cur, [t["id"] for t in lot_rows], wh_rows[0]["id"]) if len(wh_rows) == 1 else {}
     out["lots"] = []
-    for t in cur.fetchall():
+    for t in lot_rows:
         lot = {"id": t["id"], "lot_ref": t["lot_ref"], "weight_lb": _f(t["weight_lb"]), "entry_quantity": _f(t["entry_quantity"]),
+               "available_quantity": _f(balances[t["id"]]) if t["id"] in balances else None,
                "created_at": t["created_at"].isoformat() if t["created_at"] else None}
         if show_cost:
             lot["entry_cost"] = _f(t["entry_cost"])
@@ -418,14 +458,21 @@ def post_issue(body, actor: str, show_cost: bool) -> dict:
             qty = inv.parse_positive(ln.quantity)
             if qty is None:
                 raise billing_error("INVENTORY_QUANTITY_INVALID")
-            parsed.append((ln.item_id, qty))
+            parsed.append((ln.item_id, qty, ln.lot_id))
         items = _lock_items(cur, [p[0] for p in parsed])
         _require_active(items)
         state = _stock(cur, items.keys(), wh)
+        lot_state = {}
         lines = []
-        for item_id, qty in parsed:
+        for item_id, qty, lot_id in parsed:
+            lot = _named_lot(cur, items[item_id], lot_id, lot_state, wh)
             value = _take(items[item_id], state, qty)
-            lines.append({"item_id": item_id, "quantity": -qty, "unit_cost": inv.unit_cost(value, qty), "value": -value})
+            if lot is not None:
+                # The item aggregate may cover the line while its named lot cannot: the lot check decides (I-D5).
+                if lot_state[lot] < qty:
+                    raise billing_error("INVENTORY_LOT_INSUFFICIENT")
+                lot_state[lot] -= qty
+            lines.append({"item_id": item_id, "lot_id": lot, "quantity": -qty, "unit_cost": inv.unit_cost(value, qty), "value": -value})
         mid, number = _insert_movement(cur, {"kind": "issue_job", "warehouse_id": wh, "occurred_on": day, "quote_id": body.quote_id,
                                              "project_id": body.project_id, "note": body.note, "created_by": actor}, lines)
         return _movement_out(cur, mid, show_cost)
@@ -455,18 +502,26 @@ def post_adjustment(body, actor: str) -> dict:
                 if ln.total_cost is not None:
                     raise billing_error("INVENTORY_COST_NOT_ALLOWED")
                 cost = None
-            parsed.append((ln.item_id, qty, cost))
+            parsed.append((ln.item_id, qty, cost, ln.lot_id))
         items = _lock_items(cur, [p[0] for p in parsed])
         _require_active(items)
         state = _stock(cur, items.keys(), wh)
+        lot_state = {}
         lines = []
-        for item_id, qty, cost in parsed:
+        for item_id, qty, cost, lot_id in parsed:
+            lot = _named_lot(cur, items[item_id], lot_id, lot_state, wh)
             if qty > 0:
                 _put(items[item_id], state, qty, cost)
-                lines.append({"item_id": item_id, "quantity": qty, "unit_cost": inv.unit_cost(cost, qty), "value": cost})
+                if lot is not None:
+                    lot_state[lot] += qty
+                lines.append({"item_id": item_id, "lot_id": lot, "quantity": qty, "unit_cost": inv.unit_cost(cost, qty), "value": cost})
             else:
                 value = _take(items[item_id], state, -qty)
-                lines.append({"item_id": item_id, "quantity": qty, "unit_cost": inv.unit_cost(value, qty), "value": -value})
+                if lot is not None:
+                    if lot_state[lot] < -qty:
+                        raise billing_error("INVENTORY_LOT_INSUFFICIENT")
+                    lot_state[lot] += qty
+                lines.append({"item_id": item_id, "lot_id": lot, "quantity": qty, "unit_cost": inv.unit_cost(value, qty), "value": -value})
         mid, number = _insert_movement(cur, {"kind": "adjustment", "warehouse_id": wh, "occurred_on": day, "reason": reason,
                                              "note": body.note, "created_by": actor}, lines)
         return _movement_out(cur, mid, True)
@@ -498,6 +553,14 @@ def void_movement(movement_id: int, reason: str, actor: str) -> dict:
             delta[r["item_id"]][1] -= Decimal(str(r["value"]))
         for i, (dq, dv) in delta.items():
             if not inv.void_leaves_valid_stock(state[i][0], state[i][1], dq, dv):
+                raise billing_error("INVENTORY_VOID_BREAKS_STOCK")
+        lot_now = _lot_balances(cur, [r["lot_id"] for r in original], m["warehouse_id"])
+        lot_delta = {}
+        for r in original:
+            if r["lot_id"] is not None:
+                lot_delta[r["lot_id"]] = lot_delta.get(r["lot_id"], ZERO) - Decimal(str(r["quantity"]))
+        for lot, dq in lot_delta.items():
+            if lot_now[lot] + dq < 0:
                 raise billing_error("INVENTORY_VOID_BREAKS_STOCK")
         lines = [{"item_id": r["item_id"], "lot_id": r["lot_id"], "quantity": -Decimal(str(r["quantity"])),
                   "unit_cost": Decimal(str(r["unit_cost"])), "value": -Decimal(str(r["value"]))} for r in original]

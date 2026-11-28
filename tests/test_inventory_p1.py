@@ -585,14 +585,134 @@ def test_a_non_lot_item_refuses_lot_data(db):
     ok(receipt(t, 100, 500.00))
 
 
+def _lot_line(item_id, qty, lot_id=None):
+    ln = {"item_id": item_id, "quantity": qty}
+    if lot_id is not None:
+        ln["lot_id"] = lot_id
+    return ln
+
+
+def _issue_lines(db, lines):
+    return post("/inventory/issues", {"quote_id": mkquote(db), "lines": lines})
+
+
+def _adjust_lines(lines, reason="Conteo fisico"):
+    return post("/inventory/adjustments", {"reason": reason, "lines": lines})
+
+
+def _lot_available(item_id, lot_ref):
+    lots = ok(get(f"/inventory/items/{item_id}"))["lots"]
+    return next(l for l in lots if l["lot_ref"] == lot_ref)["available_quantity"]
+
+
+def _lot_id(movement, pos=0):
+    return movement["lines"][pos]["lot_id"]
+
+
 @needs_db
-def test_issue_names_no_lot_and_a_lot_id_is_not_accepted(db):
-    c = mkitem("COIL-24", lots=True)
+def test_lot_issue_posts_and_drops_the_named_lot_balance(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
+    lot = _lot_id(ok(receipt(c, 1000, 5000.00, lot_ref="C-001", weight_lb=2200)))
+    m = ok(_issue_lines(db, [_lot_line(c, 300, lot)]))
+    assert m["lines"][0]["lot_id"] == lot and m["lines"][0]["lot_ref"] == "C-001"
+    assert _lot_available(c, "C-001") == 700.0
+    assert onhand("COIL-24") == (D("700"), D("3500.00"))                           # 700 ft at 5.00 per ft
+
+
+@needs_db
+def test_decisive_case_item_sufficient_lot_insufficient_refuses_and_posts_nothing(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
+    a = _lot_id(ok(receipt(c, 100, 500.00, lot_ref="A", weight_lb=200)))
+    ok(receipt(c, 900, 4500.00, lot_ref="B", weight_lb=1800))
+    before = _counts(db)
+    refused(_issue_lines(db, [_lot_line(c, 500, a)]), 409, "INVENTORY_LOT_INSUFFICIENT")
+    assert _counts(db) == before                                                   # nothing posted
+    assert onhand("COIL-24") == (D("1000"), D("5000.00"))                           # item aggregate untouched
+    assert _lot_available(c, "A") == 100.0
+
+
+@needs_db
+def test_two_lines_on_one_lot_share_its_balance_inside_one_request(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
+    a = _lot_id(ok(receipt(c, 100, 500.00, lot_ref="A", weight_lb=200)))
+    ok(receipt(c, 900, 4500.00, lot_ref="B", weight_lb=1800))                      # item covers 120; lot A does not
+    before = _counts(db)
+    refused(_issue_lines(db, [_lot_line(c, 60, a), _lot_line(c, 60, a)]), 409, "INVENTORY_LOT_INSUFFICIENT")
+    assert _counts(db) == before
+    ok(_issue_lines(db, [_lot_line(c, 60, a)]))
+    assert _lot_available(c, "A") == 40.0
+
+
+@needs_db
+def test_a_lot_tracked_issue_line_must_name_a_lot(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
     ok(receipt(c, 1000, 5000.00, lot_ref="C-001", weight_lb=2200))
-    qid = mkquote(db)
-    r = post("/inventory/issues", {"quote_id": qid, "lines": [{"item_id": c, "quantity": 10, "lot_id": 1}]})
-    assert r.status_code == 422                                                              # I-D5: issues do not name a coil
-    assert ok(issue(qid, c, 10))["lines"][0]["lot_id"] is None
+    refused(_issue_lines(db, [_lot_line(c, 10)]), 400, "INVENTORY_LOT_NAME_REQUIRED")
+
+
+@needs_db
+def test_another_items_lot_is_refused(db):
+    c1 = mkitem("COIL-24", unit="Ft", lots=True)
+    c2 = mkitem("COIL-25", unit="Ft", lots=True)
+    lot_c2 = _lot_id(ok(receipt(c2, 1000, 5000.00, lot_ref="D-001", weight_lb=2200)))
+    ok(receipt(c1, 1000, 5000.00, lot_ref="C-001", weight_lb=2200))
+    refused(_issue_lines(db, [_lot_line(c1, 10, lot_c2)]), 400, "INVENTORY_LOT_MISMATCH")
+    refused(_issue_lines(db, [_lot_line(c1, 10, 999999)]), 400, "INVENTORY_LOT_MISMATCH")
+
+
+@needs_db
+def test_a_non_lot_item_refuses_a_lot_on_issue_and_adjustment(db):
+    t = mkitem("TUBO-1")
+    ok(receipt(t, 100, 1000.00))
+    refused(_issue_lines(db, [_lot_line(t, 10, 1)]), 400, "INVENTORY_LOT_NOT_ALLOWED")
+    refused(_adjust_lines([{"item_id": t, "quantity": -1, "lot_id": 1}]), 400, "INVENTORY_LOT_NOT_ALLOWED")
+    assert onhand("TUBO-1") == (D("100"), D("1000.00"))
+
+
+@needs_db
+def test_void_of_a_lot_issue_restores_the_named_lot_exactly(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
+    lot = _lot_id(ok(receipt(c, 1000, 5000.00, lot_ref="C-001", weight_lb=2200)))
+    mid = ok(_issue_lines(db, [_lot_line(c, 300, lot)]))["id"]
+    assert _lot_available(c, "C-001") == 700.0
+    rv = ok(void(mid))
+    assert rv["lines"][0]["lot_id"] == lot                                         # the reversal inherits the lot
+    assert _lot_available(c, "C-001") == 1000.0
+    assert onhand("COIL-24") == (D("1000"), D("5000.00"))
+
+
+@needs_db
+def test_void_of_a_receipt_is_refused_when_its_lot_was_already_issued(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
+    a = _lot_id(ok(receipt(c, 100, 500.00, lot_ref="A", weight_lb=200)))
+    ok(receipt(c, 900, 4500.00, lot_ref="B", weight_lb=1800))
+    ok(_issue_lines(db, [_lot_line(c, 100, a)]))
+    rid = sql_rows(db, "SELECT movement_id FROM inv_movement_lines WHERE lot_id = %s AND kind = 'receipt'", (a,))[0]["movement_id"]
+    refused(void(rid), 409, "INVENTORY_VOID_BREAKS_STOCK")                          # item stock would hold, lot A would go negative
+    assert _lot_available(c, "A") == 0.0
+
+
+@needs_db
+def test_adjustment_lot_rules(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
+    a = _lot_id(ok(receipt(c, 100, 500.00, lot_ref="A", weight_lb=200)))
+    ok(receipt(c, 900, 4500.00, lot_ref="B", weight_lb=1800))                      # item covers 101; lot A does not
+    refused(_adjust_lines([{"item_id": c, "quantity": -10}]), 400, "INVENTORY_LOT_NAME_REQUIRED")
+    refused(_adjust_lines([{"item_id": c, "quantity": -101, "lot_id": a}]), 409, "INVENTORY_LOT_INSUFFICIENT")
+    refused(_adjust_lines([{"item_id": c, "quantity": 5, "lot_id": a}]), 400, "INVENTORY_COST_REQUIRED")
+    ok(_adjust_lines([{"item_id": c, "quantity": -10, "lot_id": a}]))
+    assert _lot_available(c, "A") == 90.0
+    ok(_adjust_lines([{"item_id": c, "quantity": 5, "total_cost": 25.00, "lot_id": a}]))   # a gain into the named lot
+    assert _lot_available(c, "A") == 95.0
+    assert onhand("COIL-24") == (D("995"), D("4975.00"))                           # A 95 at 5.00 + B 900 at 5.00
+
+
+@needs_db
+def test_lot_issue_migration_constraint_allows_issue_and_adjustment_lines(db):
+    c = mkitem("COIL-24", unit="Ft", lots=True)
+    a = _lot_id(ok(receipt(c, 100, 500.00, lot_ref="A", weight_lb=200)))
+    ok(_issue_lines(db, [_lot_line(c, 10, a)]))
+    assert sql_rows(db, "SELECT count(*) AS n FROM inv_movement_lines WHERE lot_id = %s AND kind = 'issue_job'", (a,))[0]["n"] == 1
 
 
 # ================================================================================== opening stock
@@ -812,9 +932,8 @@ def test_check_constraints_unit_kind_sign_and_job_reference(db):
     iid = ok(issue(qid, t, 1))["id"]
     sql_fails(db, line, (iid, "issue_job", t, 1, 1), exc=ck)
     sql_fails(db, line, (iid, "issue_job", t, -1, 5), exc=ck)                                              # an exit never adds value
-    lot = "INSERT INTO inv_movement_lines (movement_id, kind, position, item_id, lot_id, quantity, unit_cost, value) VALUES (%s, 'issue_job', 9, %s, 1, -1, 1, -1)"
     sql_exec(db, "INSERT INTO inv_lots (item_id, lot_ref, weight_lb, entry_quantity, entry_cost) VALUES (%s, 'L', 1, 1, 1)", (t,))
-    sql_fails(db, lot, (iid, t), exc=ck)                                                                   # a lot only rides entry lines
+    # I-D5: a lot reference is now allowed on issue_job and adjustment lines (see the lot patch migration)
     sql_fails(db, "INSERT INTO inv_lots (item_id, lot_ref, weight_lb, entry_quantity, entry_cost) VALUES (%s, 'L0', 0, 1, 1)", (t,), exc=ck)
     sql_fails(db, "INSERT INTO inv_lots (item_id, lot_ref, weight_lb, entry_quantity, entry_cost) VALUES (%s, 'L', 1, 1, 1)", (t,),
               exc=psycopg2.errors.UniqueViolation)
@@ -966,7 +1085,8 @@ def test_migration_touches_no_existing_table_and_rolls_back_only_while_empty():
     name = "metpro_inv_scratch_" + uuid.uuid4().hex[:8]
     conn = psycopg2.connect(admin_dsn); conn.autocommit = True
     conn.cursor().execute(f'CREATE DATABASE "{name}"'); conn.close()
-    scratch = re.sub(r"dbname=\S+", "", admin_dsn).strip() + f" dbname={name}"
+    # make_dsn accepts both the URI and key=value forms and replaces only dbname
+    scratch = psycopg2.extensions.make_dsn(admin_dsn, dbname=name)
 
     def run(x, is_file=True, check=True):
         cmd = ["psql", scratch, "-v", "ON_ERROR_STOP=1", "-q", "-At"] + (["-f", x] if is_file else ["-c", x])
