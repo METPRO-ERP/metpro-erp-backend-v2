@@ -86,7 +86,12 @@ def _category_heading(pdf, item, current, width):
     pdf.set_font("Arial", "B", 7)
     pdf.set_fill_color(235, 235, 235)
     pdf.set_text_color(30, 30, 30)
-    pdf.cell(width, 5, sanitize_text(label)[:80], 1, 1, "L", True)
+    text = sanitize_text(label)
+    if pdf.get_string_width(text) <= width - 2 * pdf.c_margin:
+        pdf.cell(width, 5, text, 1, 1, "L", True)  # fits on one line: the original path (output identical)
+    else:
+        # B2: a long heading wraps inside the full-width bar instead of being cut at 80 characters.
+        pdf.multi_cell(width, 5, text, 1, "L", True, new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Arial", "", 7)
     pdf.set_text_color(30, 30, 30)
     return cat
@@ -568,10 +573,28 @@ def build_quote_invoice_pdf(
     for dc in dynamic_lines:
         pdf.set_x(summary_x)
         pdf.set_text_color(100, 100, 100)
-        label = sanitize_text(f"{dc['name'][:22]} ({dc['percentage']:.1f}%):")
-        pdf.cell(45, 4, label, 0, 0, 'L')
-        pdf.set_text_color(60, 60, 60)
-        pdf.cell(25, 4, f"${dc['amount']:,.2f}", 0, 1, 'R')
+        label = sanitize_text(f"{dc['name']} ({dc['percentage']:.1f}%):")
+        if pdf.get_string_width(label) <= 45 - 2 * pdf.c_margin:
+            # fits on one line: the original path (output identical for a name that fit before)
+            pdf.cell(45, 4, label, 0, 0, 'L')
+            pdf.set_text_color(60, 60, 60)
+            pdf.cell(25, 4, f"${dc['amount']:,.2f}", 0, 1, 'R')
+        else:
+            # B2: a long charge name wraps inside its 45 mm label column (was cut at 22 characters); the amount
+            # stays on the first line, right-aligned in its own 25 mm column.
+            lines = pdf.multi_cell(45, 4, label, 0, 'L', split_only=True)
+            if pdf.get_y() + 4 * len(lines) > pdf.page_break_trigger:
+                pdf.add_page()
+                pdf.set_x(summary_x)
+                pdf.set_text_color(100, 100, 100)
+            y0 = pdf.get_y()
+            for i, line in enumerate(lines):
+                pdf.set_xy(summary_x, y0 + 4 * i)
+                pdf.cell(45, 4, line, 0, 0, 'L')
+            pdf.set_xy(summary_x + 45, y0)
+            pdf.set_text_color(60, 60, 60)
+            pdf.cell(25, 4, f"${dc['amount']:,.2f}", 0, 0, 'R')
+            pdf.set_xy(pdf.l_margin, y0 + 4 * len(lines))
 
     pdf.ln(2)
     pdf.set_draw_color(220, 220, 220)

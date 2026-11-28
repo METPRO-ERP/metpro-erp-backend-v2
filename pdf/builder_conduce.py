@@ -43,6 +43,19 @@ def _project_value(pdf, text):
         pdf.multi_cell(PROJECT_VALUE_W, 4, text, 0, 'L', new_x="LMARGIN", new_y="NEXT")
 
 
+CLIENT_VALUE_W = 65  # right column value width (x 135 to 200), same as the quote and invoice header (R1)
+
+
+def _client_value(pdf, text):
+    """B1: a client header value wraps inside its column instead of being cut at 40. A value that fits on one line
+    keeps the original single-line cell (byte-identical output); a longer one wraps, nothing is cut."""
+    text = sanitize_text(text)
+    if pdf.get_string_width(text) <= CLIENT_VALUE_W - 2 * pdf.c_margin:
+        pdf.cell(0, 4, text, 0, 1)
+    else:
+        pdf.multi_cell(CLIENT_VALUE_W, 4, text, 0, 'L', new_x="LMARGIN", new_y="NEXT")
+
+
 def create_conduce_pdf(doc_id, doc_date, client, project_name, notes, items, signer_name=None, seal=None):
     """Generate PDF bytes for a conduce (delivery note)."""
     from core.visibility import customer_items
@@ -118,7 +131,7 @@ def create_conduce_pdf(doc_id, doc_date, client, project_name, notes, items, sig
     pdf.cell(25, 4, 'Cliente:', 0, 0)
     pdf.set_font('Arial', '', 7)
     pdf.set_text_color(30, 30, 30)
-    pdf.cell(0, 4, sanitize_text(client["company_name"])[:40], 0, 1)
+    _client_value(pdf, client["company_name"])
 
     if client.get('contact_name'):
         pdf.set_x(right_x)
@@ -127,7 +140,7 @@ def create_conduce_pdf(doc_id, doc_date, client, project_name, notes, items, sig
         pdf.cell(25, 4, 'Contacto:', 0, 0)
         pdf.set_font('Arial', '', 7)
         pdf.set_text_color(30, 30, 30)
-        pdf.cell(0, 4, sanitize_text(client["contact_name"])[:40], 0, 1)
+        _client_value(pdf, client["contact_name"])
 
     if client.get('address'):
         pdf.set_x(right_x)
@@ -136,7 +149,7 @@ def create_conduce_pdf(doc_id, doc_date, client, project_name, notes, items, sig
         pdf.cell(25, 4, 'Dirección:', 0, 0)
         pdf.set_font('Arial', '', 7)
         pdf.set_text_color(30, 30, 30)
-        pdf.cell(0, 4, sanitize_text(client["address"])[:40], 0, 1)
+        _client_value(pdf, client["address"])
 
     pdf.set_y(max(pdf.get_y(), left_end_y))  # the items start below BOTH columns
     pdf.ln(8)

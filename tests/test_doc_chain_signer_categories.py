@@ -27,6 +27,7 @@ def test_conduce_label_from_invoice_number():
 
 class _Pdf:
     """Records text drawn so layout can be asserted without parsing a PDF."""
+    c_margin = 0  # real attribute on FPDF; the fits-on-one-line test reads it (polish B2); get_string_width stays the stub's 0
     def __init__(self):
         self.texts = []
     def __getattr__(self, name):
