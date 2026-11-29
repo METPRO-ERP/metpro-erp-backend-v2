@@ -4,8 +4,8 @@ from fastapi import APIRouter, Depends
 
 from auth.service import require_auth
 from core import inventory as inv
-from . import service
-from .models import AdjustIn, IssueIn, ItemIn, ItemPatch, OpeningIn, ReceiptIn, VoidIn
+from . import invoice_link, service
+from .models import AdjustIn, ExceptionResolveIn, IssueIn, ItemIn, ItemPatch, OpeningIn, ReceiptIn, VoidIn
 
 # Every route except /inventory/options checks the switch FIRST (404 FEATURE_DISABLED, even for non-admins), then the
 # role. Only issue_job (and reading items and on-hand quantities, without any cost) is open to any signed-in user (I-D8).
@@ -104,3 +104,16 @@ def get_movement(movement_id: int, current_user: dict = Depends(require_auth)):
 def void_movement(movement_id: int, body: VoidIn, current_user: dict = Depends(require_auth)):
     _admin(current_user)
     return service.void_movement(movement_id, body.reason, _actor(current_user))
+
+
+# Invoice-linked stock (plan L-D3, D-d): exceptions are admin only. Same switch-first rule as every other route here.
+@router.get("/inventory/exceptions")
+def list_exceptions(invoice_id: Optional[int] = None, open_only: bool = True, current_user: dict = Depends(require_auth)):
+    _admin(current_user)
+    return invoice_link.list_exceptions(invoice_id, open_only)
+
+
+@router.post("/inventory/exceptions/{exception_id}/resolve")
+def resolve_exception(exception_id: int, body: ExceptionResolveIn, current_user: dict = Depends(require_auth)):
+    _admin(current_user)
+    return invoice_link.resolve_exception(exception_id, body.movement_id, body.note or "", _actor(current_user))

@@ -1378,6 +1378,12 @@ def _invoice_line_amounts(item: dict) -> tuple:
     return qty, price, discount, round(gross - discount, 2)
 
 
+def _stock_lines(items: list) -> list:
+    """Quote lines as the invoice link reads them: every line with its product, quantity and unit (D-a: hidden lines count)."""
+    return [{"product_id": it.get("product_id"), "quantity": it.get("quantity"), "unit": it.get("unit_of_measure"),
+             "ref": it.get("id")} for it in items]
+
+
 def quote_grand_and_itbis(quote: dict, items: list, charges: dict) -> tuple:
     """(grand_total, itbis) of a quote as billed: the stored grand_total when present, else recomputed.
 
@@ -1561,6 +1567,10 @@ def convert_quote_to_invoice(quote_id: str, created_by_user_id: Optional[str] = 
         status_history.record(cursor, status_history.INVOICE, invoice_id, None, "Pending", created_by_user_id,
                               note="from quote " + str(quote_id))
 
+        # Plan L-D1..L-D3: automatic issue for the driven product lines. Savepointed inside; never blocks the invoice.
+        from inventory.invoice_link import post_for_invoice  # local: keeps the inventory module off the import path
+        post_for_invoice(cursor, invoice_id, quote_id, _stock_lines(items), created_by_user_id)
+
         # X-01: an invoiced quote always has a project. Quotes approved before Phase 2 had none.
         # Idempotent (one project per quote). Savepoint: a project failure never blocks the invoice.
         cursor.execute("SAVEPOINT project_on_invoice")
@@ -1682,6 +1692,14 @@ def _convert_phased(conn, cursor, quote: dict, created_by_user_id: Optional[str]
         (invoice_id, phase["label"], base, base),
     )
     cursor.execute("UPDATE invoice_phases SET invoice_id = %s, status = 'Invoiced' WHERE id = %s", (invoice_id, phase_id))
+
+    # Plan L-D2: the full quantity is issued at the FIRST phase's invoice; later phases post nothing.
+    # Read only while the link is on, so switch-off statements stay exactly as before.
+    from inventory import invoice_link as _link
+    if _link.inv.invoice_link_enabled():
+        cursor.execute("SELECT MIN(phase_order) AS first FROM invoice_phases WHERE quote_id = %s", (quote_id,))
+        if int(cursor.fetchone()["first"]) == int(phase["phase_order"]):
+            _link.post_for_invoice(cursor, invoice_id, quote_id, _stock_lines(items), created_by_user_id)
 
     cursor.execute(
         "SELECT COALESCE(SUM(p.amount_snapshot), 0) AS invoiced FROM invoice_phases p "

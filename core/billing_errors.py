@@ -74,6 +74,19 @@ ERRORS = {
     "INVENTORY_LENGTH_INVALID": (400, "La longitud estándar debe ser mayor que cero y tener máximo 2 decimales"),
     "INVENTORY_ITEM_FIELDS_REQUIRED": (400, "El código y el nombre son obligatorios"),
     "INVENTORY_QUOTE_HAS_ISSUES": (409, "Esta cotización tiene material despachado desde inventario y no se puede eliminar"),
+    # Invoice-linked stock (2026-11-29, INVENTORY_INVOICE_LINK_ENABLED). Plan: claude/inventory-invoice-link-plan-2026-11-28.md
+    "INVENTORY_FLAG_REQUIRES_PRODUCT": (400, "Para contar en la factura, el artículo debe estar vinculado a un producto"),
+    "INVENTORY_FLAG_REQUIRES_NON_LOT": (400, "Un artículo que se controla por lote no puede descontarse automáticamente de la factura"),
+    "INVENTORY_FLAG_REQUIRES_ACTIVE": (409, "Quite primero la marca de factura antes de desactivar el artículo"),
+    "INVENTORY_PRODUCT_ALREADY_DRIVEN": (409, "Este producto ya tiene otro artículo de inventario que descuenta de la factura"),
+    "INVENTORY_INVOICE_DELETE_BLOCKED": (409, "La factura tiene material de inventario despachado que no se pudo devolver. Anúlela en lugar de eliminarla"),
+    "INVOICE_HAS_STOCK_EXCEPTIONS": (409, "La factura tiene excepciones de inventario registradas y no se puede eliminar. Anúlela en lugar de eliminarla"),
+    "INVENTORY_EXCEPTION_NOT_FOUND": (404, "Excepción de inventario no encontrada"),
+    "INVENTORY_EXCEPTION_ALREADY_RESOLVED": (409, "La excepción ya está resuelta"),
+    "INVENTORY_UNIT_CONFLICT": (409, "La unidad de la línea no corresponde a la unidad del artículo. No se descontó del inventario"),
+    "INVENTORY_STOCK_SHORT": (409, "No hay existencia suficiente para descontar de la factura. No se descontó del inventario"),
+    "INVENTORY_POSTING_FAILED": (500, "No se pudo registrar el descuento automático de inventario. La factura sí se registró"),
+    "INVENTORY_REVERSAL_REFUSED": (409, "No se pudo devolver el descuento automático de inventario al anular la factura"),
 }
 
 

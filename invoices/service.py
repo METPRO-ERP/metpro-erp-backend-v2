@@ -476,6 +476,9 @@ def update_invoice_status(invoice_id: int, status: str, actor_user_id: Optional[
             )
             status_history.record(cursor, status_history.INVOICE, invoice_id, current["status"], status, actor_user_id)
             if status == "Cancelled":
+                # Plan L-D4 / D-b: the automatic material issue of this invoice is reversed. A refusal is recorded; the cancel completes.
+                from inventory.invoice_link import reverse_issues, SYSTEM_CANCEL
+                reverse_issues(cursor, invoice_id, SYSTEM_CANCEL, strict=False)
                 # B-06: the quote returns to Approved so it can be invoiced again.
                 _release_quote_if_no_active_invoice(cursor, current["quote_id"], actor_user_id)
                 if current.get("phase_id"):
@@ -542,6 +545,11 @@ def delete_invoice(invoice_id: int, actor_user_id: Optional[str] = None) -> dict
         if cursor.fetchone():
             raise billing_error("INVOICE_HAS_DELIVERIES")
 
+        # Plan ruling 1 / L-D4: an invoice with stock exceptions is cancelled, not deleted; a material issue that cannot be
+        # returned refuses the delete (INVENTORY_INVOICE_DELETE_BLOCKED) and the whole delete rolls back.
+        from inventory.invoice_link import refuse_delete_with_exceptions, reverse_issues, SYSTEM_DELETE
+        refuse_delete_with_exceptions(cursor, invoice_id)
+        reverse_issues(cursor, invoice_id, SYSTEM_DELETE, strict=True)
         cursor.execute("DELETE FROM invoice_items WHERE invoice_id = %s", (invoice_id,))
         # B-05: conduce records belong to the invoice (like its items). Without this the FK
         # made any invoice with a previewed conduce impossible to delete.

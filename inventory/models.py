@@ -35,6 +35,7 @@ class ItemIn(_Base):
     product_id: Optional[int] = None
     is_dummy: bool = False
     notes: Optional[str] = None
+    drives_invoice_stock: bool = False      # plan L-D1: admin sets it; needs a product, not lot-tracked, active (D-c)
 
     @field_validator("notes", mode="before")
     @classmethod
@@ -49,6 +50,7 @@ class ItemPatch(_Base):
     is_active: Optional[bool] = None
     standard_length_ft: Optional[float] = None
     product_id: Optional[int] = None
+    drives_invoice_stock: Optional[bool] = None
 
 
 class ReceiptLine(_Base):
@@ -150,3 +152,14 @@ class OpeningIn(_Base):
 
 class VoidIn(_Base):
     reason: str
+
+
+class ExceptionResolveIn(_Base):
+    """Plan: the admin posts the correction through the normal movement flow, then names that movement here."""
+    movement_id: int
+    note: Optional[str] = None
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _note(cls, v):
+        return _blank_to_none(v)

@@ -32,6 +32,7 @@ UNIQUE_CODES = {
     "inv_lots_item_ref_key": "INVENTORY_LOT_EXISTS",
     "inv_movements_one_opening_key": "INVENTORY_OPENING_EXISTS",
     "inv_movements_one_reversal_key": "INVENTORY_ALREADY_VOID",
+    "inv_items_one_driver_per_product": "INVENTORY_PRODUCT_ALREADY_DRIVEN",
 }
 
 
@@ -262,7 +263,8 @@ def _item_out(r: dict, show_cost: bool) -> dict:
     q = Decimal(str(r.get("on_hand") or 0))
     out = {"id": r["id"], "sku": r["sku"], "name": r["name"], "kind": r["kind"], "stock_unit": r["stock_unit"],
            "tracks_lots": r["tracks_lots"], "standard_length_ft": _f(r["standard_length_ft"]), "product_id": r["product_id"],
-           "is_active": r["is_active"], "is_dummy": r["is_dummy"], "notes": r["notes"], "on_hand": _f(q)}
+           "is_active": r["is_active"], "is_dummy": r["is_dummy"], "notes": r["notes"], "on_hand": _f(q),
+           "drives_invoice_stock": bool(r.get("drives_invoice_stock", False))}
     if show_cost:
         v = Decimal(str(r.get("on_hand_value") or 0))
         out["on_hand_value"] = _f(v)
@@ -286,6 +288,18 @@ def _check_product(cursor, product_id):
             raise billing_error("INVENTORY_PRODUCT_NOT_FOUND")
 
 
+def _check_driver_flag(flag, product_id, tracks_lots: bool, is_active: bool) -> None:
+    """Plan L-D1 and D-c: a driven item is linked to a product, is not lot-tracked and is active."""
+    if not flag:
+        return
+    if product_id is None:
+        raise billing_error("INVENTORY_FLAG_REQUIRES_PRODUCT")
+    if tracks_lots:
+        raise billing_error("INVENTORY_FLAG_REQUIRES_NON_LOT")
+    if not is_active:
+        raise billing_error("INVENTORY_FLAG_REQUIRES_ACTIVE")
+
+
 def create_item(body, actor: str) -> dict:
     def work(cur):
         if not body.sku or not body.name:
@@ -295,11 +309,12 @@ def create_item(body, actor: str) -> dict:
         cur.execute("SELECT 1 FROM inv_items WHERE sku = %s", (body.sku,))
         if cur.fetchone():
             raise billing_error("INVENTORY_SKU_EXISTS")
+        _check_driver_flag(body.drives_invoice_stock, body.product_id, body.tracks_lots, True)
         cur.execute(
-            "INSERT INTO inv_items (sku, name, kind, stock_unit, tracks_lots, standard_length_ft, product_id, is_dummy, notes, created_by) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
+            "INSERT INTO inv_items (sku, name, kind, stock_unit, tracks_lots, standard_length_ft, product_id, is_dummy, notes, created_by, "
+            "drives_invoice_stock) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
             (body.sku, body.name, body.kind, body.stock_unit, body.tracks_lots, length, body.product_id, body.is_dummy,
-             body.notes, actor))
+             body.notes, actor, bool(body.drives_invoice_stock)))
         return _item_out({**dict(cur.fetchone()), "on_hand": 0, "on_hand_value": 0}, True)
     return _run("No se pudo crear el artículo", work)
 
@@ -320,6 +335,16 @@ def update_item(item_id: int, body, fields_set: set) -> dict:
         if "product_id" in fields_set:
             _check_product(cur, body.product_id)
             sets.append("product_id = %s"); params.append(body.product_id)
+        flag_now = bool(item.get("drives_invoice_stock", False))
+        flag = body.drives_invoice_stock if ("drives_invoice_stock" in fields_set and body.drives_invoice_stock is not None) else flag_now
+        product = body.product_id if "product_id" in fields_set else item["product_id"]
+        active = body.is_active if ("is_active" in fields_set and body.is_active is not None) else item["is_active"]
+        if flag:
+            _check_driver_flag(True, product, item["tracks_lots"], active)
+        if "drives_invoice_stock" in fields_set and body.drives_invoice_stock is not None and flag != flag_now:
+            if flag:
+                _check_product(cur, product)
+            sets.append("drives_invoice_stock = %s"); params.append(flag)
         if "is_active" in fields_set and body.is_active is not None:
             if body.is_active is False and item["is_active"]:
                 cur.execute("SELECT COALESCE(SUM(quantity), 0) AS q FROM inv_movement_lines WHERE item_id = %s", (item_id,))
@@ -534,44 +559,54 @@ def void_movement(movement_id: int, reason: str, actor: str) -> dict:
         raise billing_error("INVENTORY_REASON_REQUIRED")
 
     def work(cur):
-        cur.execute("SELECT * FROM inv_movements WHERE id = %s FOR UPDATE", (movement_id,))
-        m = cur.fetchone()
-        if not m:
-            raise billing_error("INVENTORY_MOVEMENT_NOT_FOUND")
-        if m["voided_at"] is not None:
-            raise billing_error("INVENTORY_ALREADY_VOID")
-        if m["kind"] not in VOIDABLE_KINDS:
-            raise billing_error("INVENTORY_NOT_VOIDABLE")
-        cur.execute("SELECT item_id, lot_id, quantity, unit_cost, value FROM inv_movement_lines WHERE movement_id = %s ORDER BY position",
-                    (movement_id,))
-        original = [dict(r) for r in cur.fetchall()]
-        items = _lock_items(cur, [r["item_id"] for r in original])
-        state = _stock(cur, items.keys(), m["warehouse_id"])
-        delta = {i: [ZERO, ZERO] for i in items}
-        for r in original:
-            delta[r["item_id"]][0] -= Decimal(str(r["quantity"]))
-            delta[r["item_id"]][1] -= Decimal(str(r["value"]))
-        for i, (dq, dv) in delta.items():
-            if not inv.void_leaves_valid_stock(state[i][0], state[i][1], dq, dv):
-                raise billing_error("INVENTORY_VOID_BREAKS_STOCK")
-        lot_now = _lot_balances(cur, [r["lot_id"] for r in original], m["warehouse_id"])
-        lot_delta = {}
-        for r in original:
-            if r["lot_id"] is not None:
-                lot_delta[r["lot_id"]] = lot_delta.get(r["lot_id"], ZERO) - Decimal(str(r["quantity"]))
-        for lot, dq in lot_delta.items():
-            if lot_now[lot] + dq < 0:
-                raise billing_error("INVENTORY_VOID_BREAKS_STOCK")
-        lines = [{"item_id": r["item_id"], "lot_id": r["lot_id"], "quantity": -Decimal(str(r["quantity"])),
-                  "unit_cost": Decimal(str(r["unit_cost"])), "value": -Decimal(str(r["value"]))} for r in original]
-        # The reversal carries the job reference, so material cost by job nets out.
-        vid, number = _insert_movement(cur, {"kind": "void", "warehouse_id": m["warehouse_id"], "occurred_on": business_today(),
-                                             "quote_id": m["quote_id"], "project_id": m["project_id"], "reason": reason,
-                                             "reverses_movement_id": movement_id, "created_by": actor}, lines)
-        cur.execute("UPDATE inv_movements SET voided_at = now(), voided_by = %s, void_reason = %s WHERE id = %s",
-                    (actor, reason, movement_id))
+        vid = void_in_cursor(cur, movement_id, reason, actor)
         return _movement_out(cur, vid, True)
     return _run("No se pudo anular el movimiento", work)
+
+
+def void_in_cursor(cur, movement_id: int, reason: str, actor: str) -> int:
+    """The void itself, inside the caller's transaction (used by the invoice cancel and delete reversals, plan L-D4).
+    Raises the registered refusal and writes nothing when it refuses. Returns the reversal's movement id."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise billing_error("INVENTORY_REASON_REQUIRED")
+    cur.execute("SELECT * FROM inv_movements WHERE id = %s FOR UPDATE", (movement_id,))
+    m = cur.fetchone()
+    if not m:
+        raise billing_error("INVENTORY_MOVEMENT_NOT_FOUND")
+    if m["voided_at"] is not None:
+        raise billing_error("INVENTORY_ALREADY_VOID")
+    if m["kind"] not in VOIDABLE_KINDS:
+        raise billing_error("INVENTORY_NOT_VOIDABLE")
+    cur.execute("SELECT item_id, lot_id, quantity, unit_cost, value FROM inv_movement_lines WHERE movement_id = %s ORDER BY position",
+                (movement_id,))
+    original = [dict(r) for r in cur.fetchall()]
+    items = _lock_items(cur, [r["item_id"] for r in original])
+    state = _stock(cur, items.keys(), m["warehouse_id"])
+    delta = {i: [ZERO, ZERO] for i in items}
+    for r in original:
+        delta[r["item_id"]][0] -= Decimal(str(r["quantity"]))
+        delta[r["item_id"]][1] -= Decimal(str(r["value"]))
+    for i, (dq, dv) in delta.items():
+        if not inv.void_leaves_valid_stock(state[i][0], state[i][1], dq, dv):
+            raise billing_error("INVENTORY_VOID_BREAKS_STOCK")
+    lot_now = _lot_balances(cur, [r["lot_id"] for r in original], m["warehouse_id"])
+    lot_delta = {}
+    for r in original:
+        if r["lot_id"] is not None:
+            lot_delta[r["lot_id"]] = lot_delta.get(r["lot_id"], ZERO) - Decimal(str(r["quantity"]))
+    for lot, dq in lot_delta.items():
+        if lot_now[lot] + dq < 0:
+            raise billing_error("INVENTORY_VOID_BREAKS_STOCK")
+    lines = [{"item_id": r["item_id"], "lot_id": r["lot_id"], "quantity": -Decimal(str(r["quantity"])),
+              "unit_cost": Decimal(str(r["unit_cost"])), "value": -Decimal(str(r["value"]))} for r in original]
+    # The reversal carries the job reference, so material cost by job nets out.
+    vid, number = _insert_movement(cur, {"kind": "void", "warehouse_id": m["warehouse_id"], "occurred_on": business_today(),
+                                         "quote_id": m["quote_id"], "project_id": m["project_id"], "reason": reason,
+                                         "reverses_movement_id": movement_id, "created_by": actor}, lines)
+    cur.execute("UPDATE inv_movements SET voided_at = now(), voided_by = %s, void_reason = %s WHERE id = %s",
+                (actor, reason, movement_id))
+    return vid
 
 
 # ----------------------------------------------------------------------------------------------- opening stock

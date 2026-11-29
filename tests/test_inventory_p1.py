@@ -1175,6 +1175,7 @@ def test_every_inventory_code_raised_in_source_is_registered():
                 if f.endswith(".py"):
                     raised |= set(re.findall(r'"(INVENTORY_[A-Z_]+)"', open(os.path.join(dirpath, f), encoding="utf-8").read()))
     raised.discard("INVENTORY_ENABLED")                                   # the switch name, not an error code
+    raised.discard("INVENTORY_INVOICE_LINK_ENABLED")                      # invoice-link switch name (2026-11-29), not a code
     assert raised and not (raised - set(ERRORS)), sorted(raised - set(ERRORS))
     for code in ("INVENTORY_LENGTH_INVALID", "INVENTORY_ITEM_FIELDS_REQUIRED", "INVENTORY_QUOTE_HAS_ISSUES"):
         assert code in ERRORS and ERRORS[code][1]

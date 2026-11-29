@@ -74,3 +74,34 @@ def void_leaves_valid_stock(on_hand: Decimal, on_hand_value: Decimal, delta_qty:
     if q == 0 and v != 0:
         return False
     return True
+
+
+# ---------------------------------------------------------------------------------------------- invoice link (2026-11-29)
+# Plan: claude/inventory-invoice-link-plan-2026-11-28.md. Unit equivalence is judged AFTER mapping (build clarification 1):
+# "Pie" and "Ft" name the same unit; "Lb" against "Ft" is a genuine conflict. A blank line unit means no unit: it posts.
+INVOICE_LINK_SWITCH = "INVENTORY_INVOICE_LINK_ENABLED"
+_UNIT_ALIASES = {
+    "ft": "Ft", "pie": "Ft", "pies": "Ft",
+    "lb": "Lb", "lbs": "Lb", "libra": "Lb", "libras": "Lb",
+    "unidad": "Unidad", "unidades": "Unidad", "und": "Unidad", "uds": "Unidad", "u": "Unidad",
+}
+
+
+def invoice_link_enabled() -> bool:
+    """Both switches: the module, and the link. Off = nothing is posted (reversals still run, see D-b)."""
+    from core.switches import switch_on
+    return inventory_enabled() and switch_on(INVOICE_LINK_SWITCH)
+
+
+def map_unit(value) -> Optional[str]:
+    """Canonical stock unit for a free-text line unit, or None when the text is blank or not mappable.
+
+    Callers treat blank as 'no unit' (the line posts) and a non-blank None as an unmappable unit (an exception)."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    return _UNIT_ALIASES.get(text)
+
+
+def is_blank_unit(value) -> bool:
+    return value is None or str(value).strip() == ""
