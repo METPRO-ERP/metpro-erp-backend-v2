@@ -232,6 +232,9 @@ def delete_product(product_id: int) -> dict:
             conn.commit()
             return {"message": "Producto archivado: se usa en cotizaciones o facturas", "archived": True}
 
+        # Invoice-linked stock (plan L-D1): a driven product is never hard-deleted. Registered refusal, not a raw FK error.
+        from inventory.invoice_link import refuse_product_delete_if_driver
+        refuse_product_delete_if_driver(cursor, product_id)
         cursor.execute("DELETE FROM products WHERE id = %s", (product_id,))
         conn.commit()
         return {"message": "Producto eliminado correctamente", "archived": False}

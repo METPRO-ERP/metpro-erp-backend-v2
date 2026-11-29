@@ -78,6 +78,7 @@ ERRORS = {
     "INVENTORY_FLAG_REQUIRES_PRODUCT": (400, "Para contar en la factura, el artículo debe estar vinculado a un producto"),
     "INVENTORY_FLAG_REQUIRES_NON_LOT": (400, "Un artículo que se controla por lote no puede descontarse automáticamente de la factura"),
     "INVENTORY_FLAG_REQUIRES_ACTIVE": (409, "Quite primero la marca de factura antes de desactivar el artículo"),
+    "INVENTORY_PRODUCT_DRIVES_STOCK": (409, "El producto descuenta de la factura por inventario. Quite la marca o desvincúlelo del artículo antes de eliminarlo"),
     "INVENTORY_PRODUCT_ALREADY_DRIVEN": (409, "Este producto ya tiene otro artículo de inventario que descuenta de la factura"),
     "INVENTORY_INVOICE_DELETE_BLOCKED": (409, "La factura tiene material de inventario despachado que no se pudo devolver. Anúlela en lugar de eliminarla"),
     "INVOICE_HAS_STOCK_EXCEPTIONS": (409, "La factura tiene excepciones de inventario registradas y no se puede eliminar. Anúlela en lugar de eliminarla"),

@@ -121,6 +121,20 @@ def _open_issues(cur, invoice_id: int) -> list:
     return [dict(r) for r in cur.fetchall()]
 
 
+def refuse_product_delete_if_driver(cur, product_id: int) -> None:
+    """Hard delete of a product that a driven item points to is refused with a registered code (before the FK would
+    set the link NULL and fail on the CHECK). Archiving is not affected: the link stays. Works before the migration."""
+    cur.execute("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' "
+                "AND table_name = 'inv_items' AND column_name = 'drives_invoice_stock') AS present")
+    row = cur.fetchone()
+    if not row or not row["present"]:
+        return
+    cur.execute("SELECT EXISTS (SELECT 1 FROM inv_items WHERE product_id = %s AND drives_invoice_stock) AS driven",
+                (product_id,))
+    if cur.fetchone()["driven"]:
+        raise billing_error("INVENTORY_PRODUCT_DRIVES_STOCK")
+
+
 def refuse_delete_with_exceptions(cur, invoice_id: int) -> None:
     if not _table_exists(cur):
         return

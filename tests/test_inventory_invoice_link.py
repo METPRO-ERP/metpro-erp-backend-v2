@@ -456,3 +456,74 @@ def test_exceptions_are_admin_only_and_resolution_is_once_only(db):
     with pytest.raises(Exception):
         cur.execute("DELETE FROM inv_stock_exceptions WHERE id = %s", (exc_id,))
     conn.rollback(); conn.close()
+
+
+# ============================================================================ closing items (2026-11-28 ruling)
+
+@needs_db
+def test_deleting_a_driven_product_is_refused_with_a_registered_code_and_unflag_then_allows_it(db):
+    pid = _insert_product(db, "P-delguard")
+    item = _driven(db, pid, sku="DG-1")
+    r = client.delete(f"/products/{pid}", headers=H())
+    assert r.status_code == 409 and r.json()["code"] == "INVENTORY_PRODUCT_DRIVES_STOCK", r.text
+    assert _rows(db, "SELECT 1 FROM products WHERE id = %s", (pid,)) != []        # the product did not vanish
+    assert _rows(db, "SELECT product_id, drives_invoice_stock FROM inv_items WHERE id = %s", (item,))[0]["product_id"] == pid
+    ok(_patch(item, {"drives_invoice_stock": False}))
+    r2 = client.delete(f"/products/{pid}", headers=H())
+    assert r2.status_code == 200, r2.text
+    assert _rows(db, "SELECT 1 FROM products WHERE id = %s", (pid,)) == []
+
+
+@needs_db
+def test_archiving_a_driven_product_used_on_a_quote_is_still_allowed(db):
+    pid = _insert_product(db, "P-arch")
+    _driven(db, pid, sku="AR-1")
+    _quote(db, [_line(pid, qty=1, unit="Ft")])
+    r = client.delete(f"/products/{pid}", headers=H())
+    body = r.json()
+    assert r.status_code == 200 and body.get("data", body)["archived"] is True, r.text
+
+
+# ============================================================================ switch-off gate, full payload (2026-11-28 ruling b)
+
+VOLATILE_KEYS = {"id", "invoice_id", "invoice_number", "invoice_date", "quote_id", "quote_number", "created_at",
+                 "updated_at", "created_by_user_id", "due_date", "payment_due_date", "ncf", "status_history", "items_ids",
+                 "project_id", "phase_id"}
+
+
+def _strip(node):
+    """Remove only identifiers and clock-dependent values; everything else is compared exactly."""
+    if isinstance(node, dict):
+        return {k: _strip(v) for k, v in node.items() if k not in VOLATILE_KEYS}
+    if isinstance(node, list):
+        return [_strip(v) for v in node]
+    return node
+
+
+def _payload(invoice_id):
+    r = client.get(f"/invoices/{invoice_id}", headers=H())
+    assert r.status_code == 200, r.text
+    body = r.json()
+    return _strip(body.get("data", body))
+
+
+@needs_db
+def test_switch_off_payload_equals_switch_on_payload_for_the_same_driven_quote(db, monkeypatch):
+    """Same quote content, one invoice with the link off and one with it on. The invoice payload (every field except
+    identifiers and clock values) must match exactly. Stock is the only thing that differs, and only when on."""
+    pid = _insert_product(db, "P-gate")
+    item = _driven(db, pid, sku="GATE-1")
+    receipt(item, 100, 1000.0)
+    lines = [_line(pid, qty=10, unit="Ft", price=250.0, name="Tubo gate"),
+             _line(None, qty=2, unit=None, price=75.0, name="Servicio gate"),
+             _line(pid, qty=5, unit="Lb", price=40.0, name="Conflicto gate", hidden=True)]
+    monkeypatch.setenv(LINK, "false")
+    off_id = _convert(_quote(db, lines))["invoice_id"]
+    off_stock = _onhand(item)
+    monkeypatch.setenv(LINK, "true")
+    on_id = _convert(_quote(db, lines))["invoice_id"]
+    off, on = _payload(off_id), _payload(on_id)
+    assert len(str(off)) > 500 and off.get("items") is not None, "payload too thin to prove anything"
+    assert off == on, sorted(k for k in set(off) | set(on) if off.get(k) != on.get(k))
+    assert off_stock["q"] == D("100.00")                         # the switch-off invoice moved no stock
+    assert _issues(db, off_id) == [] and len(_issues(db, on_id)) == 1

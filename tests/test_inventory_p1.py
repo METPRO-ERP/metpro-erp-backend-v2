@@ -886,7 +886,9 @@ def test_ledger_rows_cannot_be_updated_or_deleted(db):
     sql_fails(db, "DELETE FROM inv_lots")
     sql_fails(db, "DELETE FROM inv_movements")
     sql_fails(db, "UPDATE inv_movements SET note = 'editado'")
-    sql_fails(db, "UPDATE inv_movements SET occurred_on = current_date - 1")
+    # A fixed past date, not current_date - 1: the server clock is UTC and the business date is New York, so after
+    # ~20:00 New York time current_date - 1 equals the stored date, the UPDATE changes nothing and the guard never runs.
+    sql_fails(db, "UPDATE inv_movements SET occurred_on = DATE '2000-01-01'")
     sql_fails(db, "UPDATE inv_movements SET voided_at = now(), voided_by = 'x', void_reason = '  '")     # reason is mandatory
     sql_fails(db, "UPDATE inv_movements SET voided_at = now(), voided_by = 'x', void_reason = 'r', note = 'y'")  # nothing else may move
     sql_exec(db, "UPDATE inv_movements SET voided_at = now(), voided_by = 'x', void_reason = 'r' WHERE id = %s", (mid,))   # the stamp is allowed once
