@@ -985,7 +985,8 @@ def test_switch_off_still_requires_a_signed_in_user(db, monkeypatch):
 @needs_db
 def test_switch_on_options_report_enabled_with_units_and_kinds(db):
     o = ok(get("/inventory/options", "user"))
-    assert o == {"enabled": True, "units": ["Ft", "Lb", "Unidad"], "kinds": ["raw_material", "consumable"], "multi_warehouse": False}
+    assert o == {"enabled": True, "units": ["Ft", "Lb", "Unidad"], "kinds": ["raw_material", "consumable"], "multi_warehouse": False,
+                 "invoice_link": False}  # addendum: invoice_link reported from the switch (absent here)
     assert [w["code"] for w in ok(get("/inventory/warehouses", "user"))["warehouses"]] == ["PRINCIPAL"]
 
 

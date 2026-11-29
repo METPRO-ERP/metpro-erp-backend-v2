@@ -310,6 +310,8 @@ def create_item(body, actor: str) -> dict:
         if cur.fetchone():
             raise billing_error("INVENTORY_SKU_EXISTS")
         _check_driver_flag(body.drives_invoice_stock, body.product_id, body.tracks_lots, True)
+        if body.drives_invoice_stock and not inv.invoice_link_enabled():
+            raise billing_error("FEATURE_DISABLED")
         cur.execute(
             "INSERT INTO inv_items (sku, name, kind, stock_unit, tracks_lots, standard_length_ft, product_id, is_dummy, notes, created_by, "
             "drives_invoice_stock) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
@@ -343,6 +345,8 @@ def update_item(item_id: int, body, fields_set: set) -> dict:
             _check_driver_flag(True, product, item["tracks_lots"], active)
         if "drives_invoice_stock" in fields_set and body.drives_invoice_stock is not None and flag != flag_now:
             if flag:
+                if not inv.invoice_link_enabled():
+                    raise billing_error("FEATURE_DISABLED")
                 _check_product(cur, product)
             sets.append("drives_invoice_stock = %s"); params.append(flag)
         if "is_active" in fields_set and body.is_active is not None:
@@ -429,7 +433,8 @@ def options() -> dict:
         return {"enabled": False}
     def work(cur):
         cur.execute("SELECT count(*) AS n FROM inv_warehouses WHERE is_active")
-        return {"enabled": True, "units": list(inv.UNITS), "kinds": list(inv.KINDS), "multi_warehouse": cur.fetchone()["n"] > 1}
+        return {"enabled": True, "units": list(inv.UNITS), "kinds": list(inv.KINDS), "multi_warehouse": cur.fetchone()["n"] > 1,
+                "invoice_link": inv.invoice_link_enabled()}
     return _run("No se pudo leer las opciones", work, write=False)
 
 
@@ -710,7 +715,7 @@ def list_movements(item_id: Optional[int], kind: Optional[str], quote_id: Option
         if quote_id:
             where.append("m.quote_id = %s"); params.append(quote_id)
         sql = ("SELECT m.id, m.number, m.kind, m.warehouse_id, m.occurred_on, m.quote_id, m.project_id, m.reason, m.note, "
-               "m.created_by, m.created_at, m.voided_at, m.reverses_movement_id, "
+               "m.created_by, m.created_at, m.voided_at, m.reverses_movement_id, m.source_type, m.source_id, "
                "(SELECT COUNT(*) FROM inv_movement_lines l WHERE l.movement_id = m.id) AS line_count, "
                "(SELECT COALESCE(SUM(l.value), 0) FROM inv_movement_lines l WHERE l.movement_id = m.id) AS value "
                "FROM inv_movements m" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY m.id DESC LIMIT %s OFFSET %s")
@@ -719,7 +724,8 @@ def list_movements(item_id: Optional[int], kind: Optional[str], quote_id: Option
                                "warehouse_id": r["warehouse_id"], "occurred_on": r["occurred_on"].isoformat(), "quote_id": r["quote_id"],
                                "project_id": r["project_id"], "reason": r["reason"], "note": r["note"], "created_by": r["created_by"],
                                "created_at": r["created_at"].isoformat() if r["created_at"] else None, "voided": r["voided_at"] is not None,
-                               "reverses_movement_id": r["reverses_movement_id"], "line_count": r["line_count"], "value": _f(r["value"])}
+                               "reverses_movement_id": r["reverses_movement_id"], "source_type": r["source_type"],
+                               "source_id": r["source_id"], "line_count": r["line_count"], "value": _f(r["value"])}
                               for r in cur.fetchall()], "limit": limit, "offset": offset}
     return _run("No se pudo leer los movimientos", work, write=False)
 

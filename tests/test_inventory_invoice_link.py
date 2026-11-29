@@ -273,10 +273,11 @@ def test_full_drain_takes_the_exact_remaining_value(db):
 
 @needs_db
 def test_switch_off_posts_nothing_and_records_nothing(db, monkeypatch):
-    monkeypatch.delenv(LINK, raising=False)
+    # Addendum (flag writes refused while the switch is off): the driven item is created with the switch on.
     pid = _insert_product(db, "P-off")
     item = _driven(db, pid, sku="OFF-1")
     receipt(item, 100, 1000.0)
+    monkeypatch.delenv(LINK, raising=False)
     invoice = _convert(_quote(db, [_line(pid, qty=10, unit="Ft")]))
     assert _issues(db, invoice["invoice_id"]) == [] and _exceptions(db, invoice["invoice_id"]) == []
     assert _onhand(item)["q"] == D("100.00")
@@ -284,10 +285,11 @@ def test_switch_off_posts_nothing_and_records_nothing(db, monkeypatch):
 
 @needs_db
 def test_no_retroactive_posting_for_invoices_made_before_the_flag(db, monkeypatch):
-    monkeypatch.delenv(LINK, raising=False)
+    # Addendum: the driven item is created with the switch on; the invoice is then made with the switch off.
     pid = _insert_product(db, "P-retro")
     item = _driven(db, pid, sku="RET-1")
     receipt(item, 100, 1000.0)
+    monkeypatch.delenv(LINK, raising=False)
     invoice = _convert(_quote(db, [_line(pid, qty=10, unit="Ft")]))
     monkeypatch.setenv(LINK, "true")
     assert _cancel(invoice["invoice_id"]).status_code == 200
@@ -311,10 +313,12 @@ def test_invoice_output_is_identical_with_the_switch_off_and_on_for_a_non_driven
 @needs_db
 def test_fiscal_isolation_by_hash(db, monkeypatch):
     def fingerprint(flag):
-        monkeypatch.setenv(LINK, flag)
+        # Addendum: the driven item is created with the switch on; the switch under test is set afterwards.
+        monkeypatch.setenv(LINK, "true")
         pid = _insert_product(db, f"P-fp-{flag}")
         item = _driven(db, pid, sku=f"FP-{flag}")
         receipt(item, 100, 1000.0)
+        monkeypatch.setenv(LINK, flag)
         invoice = _convert(_quote(db, [_line(pid, qty=10, unit="Ft", price=200.0)]))
         row = _rows(db, "SELECT grand_total, itbis_total, subtotal, status FROM invoices WHERE id = %s", (invoice["invoice_id"],))[0]
         return hashlib.sha256(repr(sorted((k, str(v)) for k, v in row.items())).encode()).hexdigest()
